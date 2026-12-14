@@ -15,7 +15,9 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 # name -> source files (relative to repo root)
 $tests = @(
-    @{ name = 'test_line_sensor'; files = @('test\test_line_sensor.c', 'src\algo\line_sensor.c') }
+    @{ name = 'test_line_sensor'; files = @('test\test_line_sensor.c', 'src\algo\line_sensor.c') },
+    @{ name = 'test_pid';         files = @('test\test_pid.c',         'src\algo\pid.c') },
+    @{ name = 'test_motor_mix';   files = @('test\test_motor_mix.c',   'src\algo\motor_mix.c') }
 )
 
 $failed = 0
