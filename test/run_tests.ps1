@@ -17,7 +17,9 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $tests = @(
     @{ name = 'test_line_sensor'; files = @('test\test_line_sensor.c', 'src\algo\line_sensor.c') },
     @{ name = 'test_pid';         files = @('test\test_pid.c',         'src\algo\pid.c') },
-    @{ name = 'test_motor_mix';   files = @('test\test_motor_mix.c',   'src\algo\motor_mix.c') }
+    @{ name = 'test_motor_mix';   files = @('test\test_motor_mix.c',   'src\algo\motor_mix.c') },
+    @{ name = 'test_odometer';    files = @('test\test_odometer.c',    'src\algo\odometer.c') },
+    @{ name = 'test_car_fsm';     files = @('test\test_car_fsm.c',     'src\algo\car_fsm.c', 'src\algo\line_sensor.c', 'src\algo\pid.c', 'src\algo\motor_mix.c', 'src\algo\odometer.c') }
 )
 
 $failed = 0

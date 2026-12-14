@@ -1,0 +1,209 @@
+/*
+ * test_car_fsm.c —— 整车状态机自测
+ *
+ * 用假传感器数据把整圈流程走一遍：
+ * 待机 -> 发车 -> 循迹 -> 数十字 -> 第 2 次十字后跑里程 -> 刹车 -> 停稳
+ */
+#include <stdio.h>
+#include "car_fsm.h"
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define DT (0.01f)
+
+static void check(int cond, const char *name, long got, long want)
+{
+    if (cond) {
+        g_pass++;
+        printf("  PASS  %-44s (got %ld)\n", name, got);
+    } else {
+        g_fail++;
+        printf("  FAIL  %-44s got %ld, want %ld\n", name, got, want);
+    }
+}
+
+/* 连喂 n 拍同一个掩码 */
+static void feed(car_t *c, const car_cfg_t *cfg, sensor_mask_t m, int n, car_out_t *out)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        car_step(c, cfg, m, DT, out);
+    }
+}
+
+static void test_idle(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+
+    printf("[待机]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+
+    car_step(&c, &cfg, 0x02, DT, &out);
+    check(out.state == CAR_IDLE, "上电后是 IDLE", out.state, CAR_IDLE);
+    check(out.drive_enable == 0, "IDLE 时驱动失能", out.drive_enable, 0);
+    check(out.left_pwm == 0 && out.right_pwm == 0, "IDLE 时电机不转", out.left_pwm, 0);
+
+    /* 未发车时喂 111 不该计十字 */
+    feed(&c, &cfg, 0x07, 10, &out);
+    check(out.cross_count == 0, "IDLE 时不计十字", out.cross_count, 0);
+}
+
+static void test_run_direction(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+
+    printf("[循迹方向]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+    check(c.state == CAR_RUN, "发车后进入 RUN", c.state, CAR_RUN);
+
+    /* 居中：稳定后左右应相等 */
+    feed(&c, &cfg, 0x02, 60, &out);
+    check(out.left_pwm == out.right_pwm, "居中 010 -> 左右相等", out.left_pwm, out.right_pwm);
+    check(out.drive_enable == 1, "RUN 时驱动使能", out.drive_enable, 1);
+
+    /* 左+中压线 = 车偏右 = 需要左转 = 左轮慢右轮快 */
+    feed(&c, &cfg, 0x03, 60, &out);
+    check(out.left_pwm < out.right_pwm, "110 -> 需左转 -> 左轮慢", out.left_pwm, out.right_pwm);
+
+    /* 中+右压线 = 车偏左 = 需要右转 = 左轮快右轮慢 */
+    feed(&c, &cfg, 0x06, 60, &out);
+    check(out.left_pwm > out.right_pwm, "011 -> 需右转 -> 左轮快", out.left_pwm, out.right_pwm);
+
+    /* 弯道降速：严重偏移时基础速度应低于直道 */
+    feed(&c, &cfg, 0x02, 60, &out);
+    {
+        int straight_left;
+        int curve_left;
+        straight_left = out.left_pwm;
+        feed(&c, &cfg, 0x01, 60, &out);
+        curve_left = out.left_pwm;
+        check(curve_left < straight_left, "严重偏移时速度低于直道", curve_left, straight_left);
+    }
+}
+
+static void test_cross_count(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+
+    printf("[十字计数：边沿 + 冷却]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    feed(&c, &cfg, 0x02, 60, &out);      /* 先跑一会儿 */
+    check(out.cross_count == 0, "没遇到横线时计数为 0", out.cross_count, 0);
+
+    /* 连续 5 拍 111 只算 1 次（边沿触发，不是每拍都计） */
+    feed(&c, &cfg, 0x07, 5, &out);
+    check(out.cross_count == 1, "连续 5 拍 111 只计 1 次", out.cross_count, 1);
+
+    /* 冷却期内再来一次不该计数 */
+    feed(&c, &cfg, 0x02, 5, &out);
+    feed(&c, &cfg, 0x07, 3, &out);
+    check(out.cross_count == 1, "冷却期内不重复计", out.cross_count, 1);
+
+    /* 冷却期过后（20 拍）再遇横线 -> 第 2 次 */
+    feed(&c, &cfg, 0x02, 25, &out);
+    feed(&c, &cfg, 0x07, 3, &out);
+    check(out.cross_count == 2, "冷却后第 2 次横线 -> 计数 2", out.cross_count, 2);
+}
+
+static void test_finish(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+    int i;
+    int saw_brake;
+
+    printf("[终点：第 2 次十字 + 2.37m]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    feed(&c, &cfg, 0x02, 60, &out);
+    feed(&c, &cfg, 0x07, 3, &out);      /* 第 1 次十字 */
+    feed(&c, &cfg, 0x02, 25, &out);
+    feed(&c, &cfg, 0x07, 3, &out);      /* 第 2 次十字 */
+    check(out.cross_count == 2, "已过第 2 次十字", out.cross_count, 2);
+
+    /* 第 2 次十字后一直居中跑，应该在 2.37m 减去提前量处刹车 */
+    saw_brake = 0;
+    for (i = 0; i < 800; i++) {
+        car_step(&c, &cfg, 0x02, DT, &out);
+        if (out.state == CAR_BRAKE || out.state == CAR_DONE) {
+            saw_brake = 1;
+            break;
+        }
+    }
+    check(saw_brake == 1, "跑够里程后触发刹车", out.state, CAR_BRAKE);
+    check(out.brake == 1, "刹车标志置位", out.brake, 1);
+    check(out.left_pwm == 0 && out.right_pwm == 0, "刹车时电机停转", out.left_pwm, 0);
+
+    /*
+     * 真正要验的是"第 2 次十字之后走了多远才刹车"——这直接决定终点停车精度。
+     * 阈值 = 2.37m 减去刹车提前量 80mm = 2295mm。
+     * （累计里程 out.dist_mm 没有参考价值：测试里第 2 次十字是人为喂的，位置不真实。）
+     */
+    printf("       第 2 次十字后累计 %.0f mm，阈值 %.0f mm\n",
+           c.dist_since_cross2, cfg.dist_cross2_to_finish_mm - cfg.brake_lead_mm);
+    check(c.dist_since_cross2 >= cfg.dist_cross2_to_finish_mm - cfg.brake_lead_mm,
+          "刹车时已走满阈值里程", (long)c.dist_since_cross2, 2295);
+    check(c.dist_since_cross2 < cfg.dist_cross2_to_finish_mm - cfg.brake_lead_mm + 20.0f,
+          "刹车时没有走过头（一步 6.3mm 内）", (long)c.dist_since_cross2, 2295);
+
+    /* 刹车保持后进入 DONE，并保持失能 */
+    feed(&c, &cfg, 0x02, 60, &out);
+    check(out.state == CAR_DONE, "刹车保持后进入 DONE", out.state, CAR_DONE);
+    check(out.drive_enable == 0, "DONE 后驱动失能", out.drive_enable, 0);
+
+    /* 记录刹车那一刻的里程，供人工核对 */
+    printf("       刹车时累计里程 %.0f mm（参考：一圈 4906 mm）\n", out.dist_mm);
+}
+
+static void test_lost_line(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+
+    printf("[丢线处理]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    /* 先往左偏一点，让 last_error 定下来 */
+    feed(&c, &cfg, 0x03, 60, &out);
+    check(out.left_pwm < out.right_pwm, "丢线前：需左转", out.left_pwm, out.right_pwm);
+
+    /* 丢线后短时间应沿用上一拍方向继续搜索 */
+    feed(&c, &cfg, 0x00, 10, &out);
+    check(out.state == CAR_RUN, "丢线 100ms 内仍在循迹", out.state, CAR_RUN);
+    check(out.left_pwm < out.right_pwm, "丢线时沿用上一拍方向", out.left_pwm, out.right_pwm);
+
+    /* 丢线超时 -> 安全停车 */
+    feed(&c, &cfg, 0x00, 60, &out);
+    check(out.state == CAR_BRAKE || out.state == CAR_DONE, "丢线 500ms 后安全停车", out.state, CAR_BRAKE);
+}
+
+int main(void)
+{
+    printf("==== car_fsm 自测 ====\n");
+    test_idle();
+    test_run_direction();
+    test_cross_count();
+    test_finish();
+    test_lost_line();
+    printf("---- %d passed, %d failed ----\n", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}
