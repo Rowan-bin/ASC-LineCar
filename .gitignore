@@ -1,0 +1,29 @@
+# Keil 编译产物与本地配置
+Objects/
+Listings/
+*.uvopt
+*.uvgui.*
+*.bak
+*.lnp
+*.axf
+*.o
+*.lst
+*.map
+*.crf
+*.d
+*.dep
+
+# 固件产物（是否提交 hex 由团队决定，默认不提交）
+*.hex
+*.bin
+
+# 3D 打印 / 建模中间文件
+*.stl.bak
+~$*
+
+# 编辑器与系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.tmp
