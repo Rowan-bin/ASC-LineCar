@@ -81,8 +81,9 @@ typedef struct {
     int slew_ramp;
 
     int cross_cooldown_ticks;
-    float dist_cross2_to_finish_mm;
-    float brake_lead_mm;
+    float dist_cross2_to_finish_mm; /* 第 2 次 111 检测点 -> 车头冲线点 */
+    float stop_offset_mm;           /* 目标停车点：冲线后多少 mm */
+    float brake_dist_mm;            /* 从开始刹车到停稳的距离（上车实测，仿真里由惯性决定） */
     int brake_hold_ticks;
     int lost_stop_ticks;
 

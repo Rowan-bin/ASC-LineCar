@@ -152,15 +152,17 @@ static void test_finish(void)
 
     /*
      * 真正要验的是"第 2 次十字之后走了多远才刹车"——这直接决定终点停车精度。
-     * 阈值 = 2.37m 减去刹车提前量 80mm = 2295mm。
+     * 阈值 = 检测点到冲线点 + 目标偏移 - 刹车距离。
      * （累计里程 out.dist_mm 没有参考价值：测试里第 2 次十字是人为喂的，位置不真实。）
      */
     printf("       第 2 次十字后累计 %.0f mm，阈值 %.0f mm\n",
-           c.dist_since_cross2, cfg.dist_cross2_to_finish_mm - cfg.brake_lead_mm);
-    check(c.dist_since_cross2 >= cfg.dist_cross2_to_finish_mm - cfg.brake_lead_mm,
-          "刹车时已走满阈值里程", (long)c.dist_since_cross2, 2295);
-    check(c.dist_since_cross2 < cfg.dist_cross2_to_finish_mm - cfg.brake_lead_mm + 20.0f,
-          "刹车时没有走过头（一步 6.3mm 内）", (long)c.dist_since_cross2, 2295);
+           c.dist_since_cross2,
+           cfg.dist_cross2_to_finish_mm + cfg.stop_offset_mm - cfg.brake_dist_mm);
+    check(c.dist_since_cross2 >= cfg.dist_cross2_to_finish_mm + cfg.stop_offset_mm - cfg.brake_dist_mm,
+          "刹车时已走满阈值里程", (long)c.dist_since_cross2, 2694);
+    check(c.dist_since_cross2 <
+              cfg.dist_cross2_to_finish_mm + cfg.stop_offset_mm - cfg.brake_dist_mm + 20.0f,
+          "刹车时没有走过头（一步 6.3mm 内）", (long)c.dist_since_cross2, 2694);
 
     /* 刹车保持后进入 DONE，并保持失能 */
     feed(&c, &cfg, 0x02, 60, &out);

@@ -21,7 +21,8 @@ void car_default_cfg(car_cfg_t *cfg)
 
     cfg->cross_cooldown_ticks = 20;                    /* 200ms 冷却 */
     cfg->dist_cross2_to_finish_mm = DIST_CROSS2_TO_FINISH_MM;
-    cfg->brake_lead_mm = BRAKE_LEAD_MM;
+    cfg->stop_offset_mm = STOP_OFFSET_MM;
+    cfg->brake_dist_mm = BRAKE_DIST_MM;
     cfg->brake_hold_ticks = 30;                        /* 刹车保持 300ms */
     cfg->lost_stop_ticks = 50;                         /* 丢线 500ms 就安全停车 */
 
@@ -164,10 +165,14 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
     odometer_step(&c->odo, avg, cfg->mm_s_at_full, dt);
     out->dist_mm = c->odo.dist_mm;
 
-    /* ---- 终点：第 2 次十字后走满剩余里程就刹车 ---- */
+    /*
+     * ---- 终点：第 2 次十字后走到"冲线点 + 目标偏移 - 刹车距离"就刹车 ----
+     * 绝不能早停：车头没过 P 就停 = 计时没结束，一直计到超时。
+     */
     if (c->cross2_seen) {
         c->dist_since_cross2 += c->odo.speed_mm_s * dt;
-        if (c->dist_since_cross2 >= cfg->dist_cross2_to_finish_mm - cfg->brake_lead_mm) {
+        if (c->dist_since_cross2 >=
+                cfg->dist_cross2_to_finish_mm + cfg->stop_offset_mm - cfg->brake_dist_mm) {
             c->state = CAR_BRAKE;
             c->brake_ticks = 0;
         }
