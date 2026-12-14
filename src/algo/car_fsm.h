@@ -81,7 +81,15 @@ typedef struct {
     int slew_ramp;
 
     int cross_cooldown_ticks;
+    /*
+     * 终点定位方式：
+     *   1 = 用「第 2 次十字」当基准（3 路探头才有 111 判据）
+     *   0 = 用整圈里程（2 路探头识别不了十字，只能这样）
+     * 整圈里程的误差是按比例放大的，4906mm 比 2444mm 差一倍。
+     */
+    int use_cross_anchor;
     float dist_cross2_to_finish_mm; /* 第 2 次 111 检测点 -> 车头冲线点 */
+    float dist_total_lap_mm;        /* 无十字定位时：整圈里程 */
     float stop_offset_mm;           /* 目标停车点：冲线后多少 mm */
     float brake_dist_mm;            /* 从开始刹车到停稳的距离（上车实测，仿真里由惯性决定） */
     int brake_hold_ticks;

@@ -17,6 +17,7 @@ void vehicle_init(vehicle_t *v, float x, float y, float theta,
     v->speed_scale = 1.0f;
     v->sensor_ahead = sensor_ahead;
     v->sensor_spacing = sensor_spacing;
+    v->sensor_count = 3;
     v->real_dist_mm = 0.0f;
     v->v_last = 0.0f;
 
@@ -80,8 +81,13 @@ sensor_mask_t vehicle_read_sensors(const vehicle_t *v)
     c = (float)cos((double)v->theta);
     s = (float)sin((double)v->theta);
 
-    for (i = 0; i < 3; i++) {
-        lateral = (float)(i - 1) * v->sensor_spacing;   /* 左=-s 中=0 右=+s */
+    for (i = 0; i < v->sensor_count; i++) {
+        if (v->sensor_count == 2) {
+            /* 2 路骑线布局：两探头对称跨在线两侧，间距 = sensor_spacing */
+            lateral = ((i == 0) ? -0.5f : 0.5f) * v->sensor_spacing;
+        } else {
+            lateral = (float)(i - 1) * v->sensor_spacing;   /* 左=-s 中=0 右=+s */
+        }
         px = v->x + v->sensor_ahead * c - lateral * s;
         py = v->y + v->sensor_ahead * s + lateral * c;
         if (track_is_on_line(px, py)) {

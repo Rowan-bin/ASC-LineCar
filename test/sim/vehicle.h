@@ -21,6 +21,7 @@ typedef struct {
 
     float sensor_ahead;    /* 探头排距车中心多远 mm */
     float sensor_spacing;  /* 相邻探头间距 mm */
+    int   sensor_count;    /* 探头数量：2 或 3 */
 
     float real_dist_mm;    /* 真实行驶里程（仿真真值） */
     float v_last;          /* 上一拍线速度 */

@@ -20,7 +20,9 @@ void car_default_cfg(car_cfg_t *cfg)
     cfg->slew_ramp = SPEED_RAMP_PER_TICK;
 
     cfg->cross_cooldown_ticks = 20;                    /* 200ms 冷却 */
+    cfg->use_cross_anchor = 1;                         /* 默认用第 2 次十字定位 */
     cfg->dist_cross2_to_finish_mm = DIST_CROSS2_TO_FINISH_MM;
+    cfg->dist_total_lap_mm = TRACK_LENGTH_MM;
     cfg->stop_offset_mm = STOP_OFFSET_MM;
     cfg->brake_dist_mm = BRAKE_DIST_MM;
     cfg->brake_hold_ticks = 30;                        /* 刹车保持 300ms */
@@ -81,8 +83,6 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
     motor_cmd_t target;
     motor_cmd_t cmd;
     int avg;
-    int al;
-    int ar;
 
     /* 默认输出：不动、不使能、不刹车 */
     out->left_pwm = 0;
@@ -158,21 +158,37 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
     out->right_pwm = cmd.right;
     out->drive_enable = 1;
 
-    /* ---- 里程 ---- */
-    al = (cmd.left  < 0) ? -cmd.left  : cmd.left;
-    ar = (cmd.right < 0) ? -cmd.right : cmd.right;
-    avg = (al + ar) / 2;
+    /*
+     * ---- 里程 ----
+     * ⚠️ 必须用【带符号平均】(left + right) / 2，不能用 (|left| + |right|) / 2。
+     * 内轮反转时（比如 left=-30, right=90），实际线速度是 (-30+90)/2 = 30%，
+     * 用绝对值会算成 (30+90)/2 = 60%，里程直接高估一倍。
+     * 2026-12-14 多配置仿真时，80mm 轮差速大把这个 bug 暴露出来了。
+     */
+    avg = (cmd.left + cmd.right) / 2;
     odometer_step(&c->odo, avg, cfg->mm_s_at_full, dt);
     out->dist_mm = c->odo.dist_mm;
 
     /*
-     * ---- 终点：第 2 次十字后走到"冲线点 + 目标偏移 - 刹车距离"就刹车 ----
+     * ---- 终点：走到"冲线点 + 目标偏移 - 刹车距离"就刹车 ----
      * 绝不能早停：车头没过 P 就停 = 计时没结束，一直计到超时。
+     *
+     * 定位基准两种：
+     *   有十字判据（3 路）-> 从第 2 次十字算起，里程短、误差小
+     *   无十字判据（2 路）-> 从发车算整圈里程，误差按比例放大一倍
      */
-    if (c->cross2_seen) {
-        c->dist_since_cross2 += c->odo.speed_mm_s * dt;
-        if (c->dist_since_cross2 >=
-                cfg->dist_cross2_to_finish_mm + cfg->stop_offset_mm - cfg->brake_dist_mm) {
+    if (cfg->use_cross_anchor) {
+        if (c->cross2_seen) {
+            c->dist_since_cross2 += c->odo.speed_mm_s * dt;
+            if (c->dist_since_cross2 >=
+                    cfg->dist_cross2_to_finish_mm + cfg->stop_offset_mm - cfg->brake_dist_mm) {
+                c->state = CAR_BRAKE;
+                c->brake_ticks = 0;
+            }
+        }
+    } else {
+        if (c->odo.dist_mm >=
+                cfg->dist_total_lap_mm + cfg->stop_offset_mm - cfg->brake_dist_mm) {
             c->state = CAR_BRAKE;
             c->brake_ticks = 0;
         }

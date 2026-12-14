@@ -42,6 +42,18 @@ typedef enum {
 #define LINE_ERR_FULL  1000
 
 /*
+ * 探头数量：2 或 3。
+ *   3 路：bit0=左 bit1=中 bit2=右
+ *   2 路：bit0=左 bit1=右（骑线布局，两探头跨在线两侧，线在中间时两路都压）
+ *
+ * 【为什么留 2 路】仿真对比用：2 路罚时 4s，比 3 路省 2s（一圈才 12.7s，占 11%）。
+ *   但 2 路识别不了十字（没有"全黑"判据），终点只能靠整圈里程，
+ *   误差按里程比例放大 -> 无编码器时停车无解。详见 docs/08-开发日志.md。
+ */
+void line_sensor_set_count(int n);
+int  line_sensor_get_count(void);
+
+/*
  * 原始电平 -> 掩码。
  *   raw          bit0=左 bit1=中 bit2=右 的原始引脚电平
  *   active_level 压线时的电平（config.h 的 SENSOR_ACTIVE_LEVEL，0=低电平压线）
@@ -54,9 +66,10 @@ line_state_t line_classify(sensor_mask_t mask);
 /*
  * 掩码 -> 加权偏差，单位 1/1000。
  *   负 = 需要左转，正 = 需要右转，0 = 居中
- *   左权 -1000 / 中权 0 / 右权 +1000，按压线数量取平均
+ *   3 路：左权 -1000 / 中权 0 / 右权 +1000，按压线数量取平均
+ *   2 路：左 -1000 / 右 +1000，两路都压线时为 0
  *
- * ⚠️ mask 为 000 或 111 时返回 0 —— 调用方【必须先 classify】，
+ * ⚠️ 3 路 mask 为 000 或 111 时返回 0 —— 调用方【必须先 classify】，
  *    不能直接把 LINE_CROSS / LINE_LOST 的 0 当成"居中"去控车。
  */
 int line_error_q(sensor_mask_t mask);

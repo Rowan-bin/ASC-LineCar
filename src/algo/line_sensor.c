@@ -9,19 +9,48 @@
 #define W_MID    (0)
 #define W_RIGHT  (LINE_ERR_FULL)
 
+/* 探头数量：默认 3 路 */
+static int g_sensor_count = 3;
+
+void line_sensor_set_count(int n)
+{
+    g_sensor_count = (n == 2) ? 2 : 3;
+}
+
+int line_sensor_get_count(void)
+{
+    return g_sensor_count;
+}
+
 sensor_mask_t sensor_mask_from_raw(unsigned char raw, unsigned char active_level)
 {
     unsigned char m;
+    unsigned char valid;
 
-    m = (unsigned char)(raw & SENSOR_ALL);
+    valid = (g_sensor_count == 2) ? 0x03 : SENSOR_ALL;
+    m = (unsigned char)(raw & valid);
     if (active_level == 0) {
         m = (unsigned char)(~m);          /* 低电平压线 -> 取反 */
     }
-    return (sensor_mask_t)(m & SENSOR_ALL);
+    return (sensor_mask_t)(m & valid);
 }
 
 line_state_t line_classify(sensor_mask_t mask)
 {
+    if (g_sensor_count == 2) {
+        /*
+         * 2 路（bit0=左 bit1=右）：没有"全黑 = 横线"这个判据，
+         * 所以【识别不了十字】——这是 2 路方案最大的代价。
+         */
+        switch (mask & 0x03) {
+        case 0x00: return LINE_LOST;
+        case 0x03: return LINE_CENTER;      /* 两路都压线 = 线在中间 */
+        case 0x01: return LINE_HARD_LEFT;   /* 只有左压线 = 车偏右 = 需左转 */
+        case 0x02: return LINE_HARD_RIGHT;
+        default:   return LINE_LOST;
+        }
+    }
+
     switch (mask & SENSOR_ALL) {
     case 0x07: return LINE_CROSS;       /* 111 全黑：横线 */
     case 0x00: return LINE_LOST;        /* 000 全白：丢线 */
@@ -42,6 +71,13 @@ int line_error_q(sensor_mask_t mask)
 
     sum = 0;
     cnt = 0;
+
+    if (g_sensor_count == 2) {
+        if (mask & 0x01) { sum += W_LEFT;  cnt++; }
+        if (mask & 0x02) { sum += W_RIGHT; cnt++; }
+        if (cnt == 0) return 0;
+        return sum / cnt;
+    }
 
     if (mask & SENSOR_LEFT)  { sum += W_LEFT;  cnt++; }
     if (mask & SENSOR_MID)   { sum += W_MID;   cnt++; }
