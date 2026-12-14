@@ -17,6 +17,11 @@ Listings/
 *.hex
 *.bin
 
+# PC 端测试产物
+*.exe
+*.obj
+test/build/
+
 # 3D 打印 / 建模中间文件
 *.stl.bak
 ~$*
