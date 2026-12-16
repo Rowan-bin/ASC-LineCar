@@ -31,6 +31,12 @@ void car_default_cfg(car_cfg_t *cfg)
     cfg->brake_hold_ticks = 30;                        /* 刹车保持 300ms */
     cfg->lost_stop_ticks = 50;                         /* 丢线 500ms 就安全停车 */
 
+    /* ---- 第二级停车（漏检第 2 次十字时用第 1 次十字定位）---- */
+    cfg->dist_cross1_to_finish_mm = DIST_CROSS1_TO_FINISH_MM;
+    cfg->stop_offset_backup_mm = STOP_OFFSET_BACKUP_MM;
+    cfg->cross1_dist_min_mm = CROSS1_DIST_MIN_MM;
+    cfg->cross1_dist_max_mm = CROSS1_DIST_MAX_MM;
+
     cfg->mm_s_at_full = SPEED_MM_S_AT_FULL;
 }
 
@@ -47,6 +53,7 @@ static void car_reset_run_vars(car_t *c, const car_cfg_t *cfg)
     c->last_cross_dist = 0.0f;
     c->dist_since_cross2 = 0.0f;
     c->cross2_seen = 0;
+    c->dist_since_cross1 = 0.0f;
     c->last_error = 0.0f;
     c->lost_ticks = 0;
     c->brake_ticks = 0;
@@ -67,6 +74,7 @@ void car_init(car_t *c, const car_cfg_t *cfg)
     c->last_cross_dist = 0.0f;
     c->dist_since_cross2 = 0.0f;
     c->cross2_seen = 0;
+    c->dist_since_cross1 = 0.0f;
     c->last_error = 0.0f;
     c->lost_ticks = 0;
     c->brake_ticks = 0;
@@ -153,6 +161,9 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
                 c->cross_count++;
                 c->last_cross_dist = c->odo.dist_mm;
                 c->cross_cooldown = cfg->cross_cooldown_ticks;
+                if (c->cross_count == 1) {
+                    c->dist_since_cross1 = 0.0f;   /* 第二级停车的里程基准 */
+                }
                 if (c->cross_count == 2) {
                     c->cross2_seen = 1;
                     c->dist_since_cross2 = 0.0f;
@@ -206,40 +217,65 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
     out->dist_mm = c->odo.dist_mm;
 
     /*
-     * ---- 终点：走到"冲线点 + 目标偏移 - 刹车距离"就刹车 ----
+     * ---- 终点停车：三级机制（2026-12-17 从一级扩成三级）----
+     *
      * 绝不能早停：车头没过 P 就停 = 计时没结束，一直计到超时。
      *
-     * 定位基准两种：
-     *   有十字判据（3 路）-> 从第 2 次十字算起，里程短、误差小
-     *   无十字判据（2 路）-> 从发车算整圈里程，误差按比例放大一倍
+     *   第一级  cross2 定位（正常路径）
+     *           基准点离终点 2444mm，里程误差最小。
+     *   第二级  cross1 定位（漏检 cross2）
+     *           基准点远 1488mm，误差约大一倍，但远好于整圈里程。
+     *           只在 cross1 里程落在 [MIN, MAX] 内才启用，否则视为误识别
+     *           （推导见 config.h 的 CROSS1_DIST_MIN/MAX_MM）。
+     *   第三级  整圈里程兜底（两个十字都不可用）
+     *           基准是 4906mm，精度最差，但保证车一定会停。
+     *
+     * 三级【互斥】：cross2_seen 成立走第一级；否则第二级有资格就走第二级；
+     * 两者都不成立才落到第三级。
+     *
+     * ⚠️ 为什么删掉了原来那个独立的"超一圈就刹"兜底：
+     *    第二级最大触发点 = 1249 + 4157 = 5406mm，而独立兜底在
+     *    4906 + 250 = 5156mm，会在 cross1 偏晚时抢先触发，把第二级的
+     *    上门槛架空。合并进第三级后三级严格互斥，不再互相干扰。
      */
     if (cfg->use_cross_anchor) {
         if (c->cross2_seen) {
+            /* ---- 第一级：cross2 定位 ---- */
             c->dist_since_cross2 += c->odo.speed_mm_s * dt;
             if (c->dist_since_cross2 >=
                     cfg->dist_cross2_to_finish_mm + cfg->stop_offset_mm - cfg->brake_dist_mm) {
                 c->state = CAR_BRAKE;
                 c->brake_ticks = 0;
             }
+        } else if (c->cross_count == 1 &&
+                   c->last_cross_dist >= cfg->cross1_dist_min_mm &&
+                   c->last_cross_dist <= cfg->cross1_dist_max_mm) {
+            /* ---- 第二级：cross1 定位（漏检 cross2）---- */
+            c->dist_since_cross1 += c->odo.speed_mm_s * dt;
+            if (c->dist_since_cross1 >=
+                    cfg->dist_cross1_to_finish_mm + cfg->stop_offset_backup_mm - cfg->brake_dist_mm) {
+                c->state = CAR_BRAKE;
+                c->brake_ticks = 0;
+            }
+        } else {
+            /* ---- 第三级：没有可用十字基准，用整圈里程 ---- */
+            if (c->odo.dist_mm >=
+                    cfg->dist_total_lap_mm + cfg->overshoot_limit_mm) {
+                c->state = CAR_BRAKE;
+                c->brake_ticks = 0;
+            }
         }
     } else {
+        /*
+         * 无十字判据（2 路探头）：只能靠整圈里程。
+         * 2 路方案已被仿真证伪（偏离 31~50mm，且无编码器时停车无解），
+         * 这里只保证它能停下来。
+         */
         if (c->odo.dist_mm >=
                 cfg->dist_total_lap_mm + cfg->stop_offset_mm - cfg->brake_dist_mm) {
             c->state = CAR_BRAKE;
             c->brake_ticks = 0;
         }
-    }
-
-    /*
-     * ---- 兜底：里程明显超过一圈还没停 ----
-     * 触发场景：漏检第 2 次十字（Codex 异常注入实测会让车越过终点一直跑，
-     * 最后靠丢线才停）。有了这道兜底，最坏情况是停车位置不对（罚 5s），
-     * 而不是跑到没电或超时。
-     */
-    if (c->state == CAR_RUN &&
-        c->odo.dist_mm >= cfg->dist_total_lap_mm + cfg->overshoot_limit_mm) {
-        c->state = CAR_BRAKE;
-        c->brake_ticks = 0;
     }
 
     /* ---- 丢线超时：安全停车 ---- */

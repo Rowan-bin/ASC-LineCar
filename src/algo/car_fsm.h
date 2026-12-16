@@ -64,6 +64,15 @@ typedef struct {
     float dist_since_cross2;/* 第 2 次十字之后累计的里程 */
     int cross2_seen;        /* 是否已经过第 2 次十字 */
 
+    /*
+     * 第 1 次十字之后累计的里程（第二级停车用）。
+     * ⚠️ 必须用累计值而不是 (odo.dist_mm - last_cross_dist)：
+     *    last_cross_dist 是在本拍里程累加【之前】记录的，
+     *    两者差一拍（约 5.4mm），会让第二级比第一级系统性偏 5.4mm。
+     *    用累计值和第一级完全对称。
+     */
+    float dist_since_cross1;
+
     float last_error;       /* 上一拍偏差（丢线时按它继续搜索） */
     int lost_ticks;         /* 连续丢线拍数 */
 
@@ -99,6 +108,12 @@ typedef struct {
     float brake_dist_mm;            /* 从开始刹车到停稳的距离（上车实测，仿真里由惯性决定） */
     int brake_hold_ticks;
     int lost_stop_ticks;
+
+    /* ---- 第二级停车：漏检第 2 次十字时用第 1 次十字定位（2026-12-17 新增）---- */
+    float dist_cross1_to_finish_mm; /* 第 1 次 111 检测点 -> 车头冲线点 = 1488 + 2444 */
+    float stop_offset_backup_mm;    /* 第二级的停车偏移（可用窗口比第一级窄） */
+    float cross1_dist_min_mm;       /* 第 1 次十字里程低于它视为误识别，不启用第二级 */
+    float cross1_dist_max_mm;       /* 第 1 次十字里程高于它视为误识别，不启用第二级 */
 
     float mm_s_at_full;     /* 占空比 100% 的线速度 */
 } car_cfg_t;

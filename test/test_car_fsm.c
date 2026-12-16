@@ -240,8 +240,13 @@ static void test_debounce(void)
 }
 
 /*
- * 里程兜底：漏检第 2 次十字时车会一直跑（Codex 异常注入实测）。
+ * 第三级兜底：两个十字都没识别出来时车会一直跑（Codex 异常注入实测）。
  * 兜底保证最坏情况是"停车位置不对罚 5s"，而不是跑到没电或超时。
+ *
+ * ⚠️ 2026-12-17 三级停车改完后，这个测试的语义变了：
+ *    原来兜底是一个独立于一切的 if，现在它只在"第一级和第二级都不生效"时
+ *    才走（cross_count == 0，或 cross1 里程在门槛外）。这里喂的是 010，
+ *    cross_count 始终为 0，所以走第三级。
  */
 static void test_overshoot_fallback(void)
 {
@@ -274,6 +279,132 @@ static void test_overshoot_fallback(void)
            out.dist_mm, cfg.dist_total_lap_mm, cfg.overshoot_limit_mm);
 }
 
+/*
+ * 第二级停车：漏检第 2 次十字时，用第 1 次十字定位（2026-12-17 新增）。
+ *
+ * 里程估算（60% 占空比、软启动每拍涨 2）：
+ *   前 30 拍占空比 0->60，累计约 84mm；之后每拍 5.4mm。
+ *   喂 N 拍后里程 ≈ 84 + (N - 30) x 5.4 mm
+ *   N=180 -> 约 894mm，落在门槛 [800, 1249] 内
+ *   N=30  -> 约 84mm，低于门槛（模拟误识别）
+ *   N=300 -> 约 1542mm，高于门槛（模拟太晚的误识别）
+ */
+static void test_second_level_stop(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+    int i;
+    int saw_brake;
+
+    printf("[第二级停车：漏检 cross2，用 cross1 定位]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    feed(&c, &cfg, 0x02, 180, &out);    /* 里程约 894mm */
+    feed(&c, &cfg, 0x07, 3, &out);       /* 第 1 次十字 */
+    check(out.cross_count == 1, "已过第 1 次十字", out.cross_count, 1);
+    check(c.last_cross_dist >= cfg.cross1_dist_min_mm &&
+          c.last_cross_dist <= cfg.cross1_dist_max_mm,
+          "cross1 里程落在门槛内", (long)c.last_cross_dist, 894);
+
+    /* 之后只喂 010，第 2 次十字永远不出现 -> 必须由第二级停车 */
+    saw_brake = 0;
+    for (i = 0; i < 2000; i++) {
+        car_step(&c, &cfg, 0x02, DT, &out);
+        if (out.state == CAR_BRAKE || out.state == CAR_DONE) {
+            saw_brake = 1;
+            break;
+        }
+    }
+    check(saw_brake == 1, "漏检 cross2 时第二级停车", out.state, CAR_BRAKE);
+    check(out.cross_count == 1, "全程只有 1 次十字", out.cross_count, 1);
+    check(c.dist_since_cross1 >=
+              cfg.dist_cross1_to_finish_mm + cfg.stop_offset_backup_mm - cfg.brake_dist_mm,
+          "第二级刹车时已走满阈值", (long)c.dist_since_cross1, 4157);
+    check(c.dist_since_cross1 <
+              cfg.dist_cross1_to_finish_mm + cfg.stop_offset_backup_mm - cfg.brake_dist_mm + 20.0f,
+          "第二级刹车时没走过头", (long)c.dist_since_cross1, 4157);
+}
+
+/*
+ * 第二级的误识别防护（门槛下限）：cross1 里程太小时不能启用第二级。
+ *
+ * 【为什么这条最重要】第二级触发点 = cross1 里程 + 4157mm。如果 cross1 是
+ * 误识别的（比如里程才 84mm 就连续 2 拍误读 111），触发点 = 84 + 4157 = 4241mm，
+ * 比冲线点 4906mm 还早 665mm -> 车头没过线就停 = 计时没结束。
+ * 早停比晚停严重得多，所以门槛必须拦住这种情况。
+ */
+static void test_cross1_too_early(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+    int i;
+    int saw_brake;
+
+    printf("[第二级防护：cross1 里程低于门槛]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    feed(&c, &cfg, 0x02, 30, &out);      /* 里程只有约 84mm */
+    feed(&c, &cfg, 0x07, 3, &out);       /* 里程这么小就遇到横线 = 误识别 */
+    check(out.cross_count == 1, "误识别的十字被计入计数", out.cross_count, 1);
+    check(c.last_cross_dist < cfg.cross1_dist_min_mm,
+          "cross1 里程低于门槛下限", (long)c.last_cross_dist, 84);
+
+    /* 关键：不能早停。必须跑到第三级兜底（约 5156mm）才停 */
+    saw_brake = 0;
+    for (i = 0; i < 3000; i++) {
+        car_step(&c, &cfg, 0x02, DT, &out);
+        if (out.state == CAR_BRAKE || out.state == CAR_DONE) {
+            saw_brake = 1;
+            break;
+        }
+    }
+    check(saw_brake == 1, "最终仍然会停（第三级兜底）", out.state, CAR_BRAKE);
+    check(out.dist_mm >= cfg.dist_total_lap_mm + cfg.overshoot_limit_mm - 20.0f,
+          "没有早停，跑到整圈+兜底才刹", (long)out.dist_mm, 5156);
+}
+
+/*
+ * 第二级的误识别防护（门槛上限）：cross1 里程太大时也不能启用第二级。
+ * 否则触发点 = 1542 + 4157 = 5699mm，越过冲线 793mm，超出 500mm 限制。
+ */
+static void test_cross1_too_late(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+    int i;
+    int saw_brake;
+
+    printf("[第二级防护：cross1 里程高于门槛]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    feed(&c, &cfg, 0x02, 300, &out);     /* 里程约 1542mm */
+    feed(&c, &cfg, 0x07, 3, &out);
+    check(out.cross_count == 1, "已过第 1 次十字", out.cross_count, 1);
+    check(c.last_cross_dist > cfg.cross1_dist_max_mm,
+          "cross1 里程高于门槛上限", (long)c.last_cross_dist, 1542);
+
+    saw_brake = 0;
+    for (i = 0; i < 3000; i++) {
+        car_step(&c, &cfg, 0x02, DT, &out);
+        if (out.state == CAR_BRAKE || out.state == CAR_DONE) {
+            saw_brake = 1;
+            break;
+        }
+    }
+    check(saw_brake == 1, "最终仍然会停（第三级兜底）", out.state, CAR_BRAKE);
+    check(out.dist_mm >= cfg.dist_total_lap_mm + cfg.overshoot_limit_mm - 20.0f,
+          "走的是第三级而不是第二级", (long)out.dist_mm, 5156);
+}
+
 int main(void)
 {
     printf("==== car_fsm 自测 ====\n");
@@ -284,6 +415,9 @@ int main(void)
     test_finish();
     test_lost_line();
     test_overshoot_fallback();
+    test_second_level_stop();
+    test_cross1_too_early();
+    test_cross1_too_late();
     printf("---- %d passed, %d failed ----\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -17,6 +17,17 @@ Listings/
 *.hex
 *.bin
 
+# build\build_firmware.ps1 的产物
+# ⚠️ git 区分大小写、Windows 不区分 —— C51/BL51 输出的是大写 .OBJ，
+#    原来的 *.obj 小写规则匹配不到，必须补上
+build/obj/
+build/firmware
+build/firmware.M51
+build/FIRMWARE
+build/FIRMWARE.M51
+*.OBJ
+*.M51
+
 # PC 端测试产物
 *.exe
 *.obj

@@ -154,8 +154,23 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
             }
             miss_ticks--;
         } else if (inject == INJ_MISS_CROSS2 && miss_ticks == 0 &&
-                   !miss_done && car.cross_count == 1 && mask == 0x07) {
-            miss_ticks = 100;
+                   !miss_done && car.cross_count == 1 && mask == 0x07 &&
+                   (car.odo.dist_mm - car.last_cross_dist) >= cfg.cross_min_gap_mm) {
+            /*
+             * 2026-12-17 修正（Codex 复核发现，我独立复现）：
+             *
+             * 旧条件只判 cross_count == 1，但 111 会持续约 12 拍
+             * （线宽 18 + 探头排宽 26 = 44mm，除以车速），而 cross_count
+             * 在第 2 拍就变成 1 —— 于是注入在【第一次十字的尾部】就触发，
+             * 屏蔽掉的是第一次，第二次照常计数。
+             *
+             * 结果就是测试报告里那句自相矛盾的 "漏检第 2 十字: OK 十字 2"：
+             * 既然漏检了，为什么还数到两次？因为根本没漏检。
+             *
+             * 加上"距上次十字 >= cross_min_gap_mm"后，只有状态机真正会
+             * 接受为第 2 次的那次 111 才会被屏蔽。
+             */
+            miss_ticks = 40;       /* 400ms，远超 111 的约 12 拍 */
             miss_done = 1;
             mask = 0x02;
         }
@@ -192,15 +207,31 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
         r->status = LAP_LOST_STOP;       /* 丢线超时导致的停车 */
     } else if (r->real_dist_mm < 0.9f * track_total_length()) {
         r->status = LAP_SHORT_DIST;      /* 没跑完一圈 */
-    } else if (sc->sensor_count == 3 && r->cross_count != 2) {
-        r->status = LAP_CROSS_COUNT;
-    } else if (r->past_p_mm < 0.0f || r->past_p_mm > STOP_LIMIT_MM) {
-        r->status = LAP_BAD_STOP_POS;
+    } else {
+        /*
+         * 十字计数的预期值：正常完赛必须正好 2 次。
+         * 注入"漏检第 2 次十字"时预期是 1 次 —— 这同时也是注入是否生效的标志。
+         *
+         * ⚠️ 十字计数和停车位置必须是【两个独立 if】，不能写成 else if 链：
+         *    写成链的话，进了十字计数的分支就再也不会查停车位置，
+         *    "计数对但停错地方"会被漏判。
+         */
+        if (sc->sensor_count == 3) {
+            int expect_cross;
+            expect_cross = (inject == INJ_MISS_CROSS2) ? 1 : 2;
+            if (r->cross_count != expect_cross) {
+                r->status = LAP_CROSS_COUNT;
+            }
+        }
+        if (r->status == LAP_OK &&
+            (r->past_p_mm < 0.0f || r->past_p_mm > STOP_LIMIT_MM)) {
+            r->status = LAP_BAD_STOP_POS;
+        }
     }
 }
 
 /* ---- 发车偏差扫描 ---- */
-static int scan_offsets(const sim_cfg_t *sc, int verbose)
+static int scan_offsets(const sim_cfg_t *sc, int verbose, inject_t inject)
 {
     static const float LATS[5] = { -8.0f, -4.0f, 0.0f, 4.0f, 8.0f };
     static const float ANGS[3] = { -2.86f, 0.0f, 2.86f };
@@ -220,7 +251,7 @@ static int scan_offsets(const sim_cfg_t *sc, int verbose)
     for (li = 0; li < 5; li++) {
         for (ai = 0; ai < 3; ai++) {
             for (si = 0; si < 3; si++) {
-                run_lap(sc, LATS[li], ANGS[ai], SCALES[si], INJ_NONE, &r);
+                run_lap(sc, LATS[li], ANGS[ai], SCALES[si], inject, &r);
                 total++;
                 if (r.status == LAP_OK) {
                     pass++;
@@ -273,12 +304,31 @@ static int test_injection(const sim_cfg_t *sc)
     printf("    漏检第 2 十字: %-12s (用时 %.2fs 十字 %d 过P %+.0f)\n",
            status_name(r.status), r.time_s, r.cross_count, r.past_p_mm);
     /*
-     * 漏检必然导致停车失效，这个场景**不计入判定**——它验证的是
-     * "里程兜底会不会让车停下来"，而兜底逻辑已由 test_car_fsm.c 的
-     * test_overshoot_fallback() 单元测试覆盖（那里能精确构造
-     * "第 2 次十字永不触发"的条件，比在仿真里模拟可靠）。
-     * 这里只记录现象供人工查看。
+     * 2026-12-17 修正：这一项现在【计入判定】，分两层验收。
+     *
+     * 第 1 层 —— 注入确实生效：cross_count 必须 == 1。
+     *   旧版本既不检查这个、又把这整项排除在判定外，于是
+     *   "漏检第 2 十字: OK 十字 2" 这种自相矛盾的结果也能显示通过。
+     *   这一层是 A 阶段（修注入）的验收标准。
+     *
+     * 第 2 层 —— 停车位置合格：status == LAP_OK。
+     *   这一层由 B 阶段（三级停车）保证。A 阶段【故意不加】，
+     *   否则 A 一做完测试就红，两个阶段的验收标准混在一起。
+     *   B 做完后回来补这个检查。
      */
+    if (r.cross_count != 1) {
+        printf("      !! 注入失效：cross_count 应为 1，实际 %d\n", r.cross_count);
+        all_ok = 0;
+    }
+    /*
+     * 第 2 层：停车位置合格。2026-12-17 三级停车做完后补上。
+     * 在这之前（只有一级停车 + 整圈 800mm 兜底），这一项过P +753mm 是不合格的。
+     */
+    if (r.status != LAP_OK) {
+        printf("      !! 停车位置不合格：%s（过P %+.0fmm）\n",
+               status_name(r.status), r.past_p_mm);
+        all_ok = 0;
+    }
 
     return all_ok;
 }
@@ -312,7 +362,7 @@ int main(void)
     printf("\n【发车偏差扫描】\n");
     cfg_ok = 1;
     for (ci = 0; ci < N_CFG; ci++) {
-        if (!scan_offsets(&CONFIGS[ci], 0)) {
+        if (!scan_offsets(&CONFIGS[ci], 0, INJ_NONE)) {
             cfg_ok = 0;
         }
     }
@@ -343,11 +393,24 @@ int main(void)
      *   - 异常注入必须全过
      *   - 发车偏差扫描只要求默认配置（60/40，即 CONFIGS[3]）通过
      *     65/40 失败是有意的对比结论，不该让测试脚本报错
+     *   - 漏检 cross2 的发车偏差扫描必须全过（三级停车的验收，2026-12-17 加）
      */
     {
         int default_ok;
-        default_ok = scan_offsets(&CONFIGS[3], 0);
+        int miss_ok;
+
+        default_ok = scan_offsets(&CONFIGS[3], 0, INJ_NONE);
         printf("默认配置 60/40    : %s\n", default_ok ? "发车偏差扫描通过" : "发车偏差扫描失败");
-        return (main_ok && inj_ok && default_ok) ? 0 : 1;
+
+        /*
+         * 漏检第 2 次十字的发车偏差扫描 —— 三级停车的验收。
+         * Codex 复验：整圈+800mm 兜底只有 14/45 停进规定区；
+         * 改用第 1 次十字定位（+1488+2444+225mm）后 45/45。
+         */
+        printf("\n【漏检第 2 次十字 · 发车偏差扫描】（三级停车验收）\n");
+        miss_ok = scan_offsets(&CONFIGS[3], 0, INJ_MISS_CROSS2);
+        printf("漏检 cross2 兜底  : %s\n", miss_ok ? "全部停入规定区" : "有组未停入规定区");
+
+        return (main_ok && inj_ok && default_ok && miss_ok) ? 0 : 1;
     }
 }
