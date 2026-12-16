@@ -112,10 +112,20 @@ static void test_cross_count(void)
     feed(&c, &cfg, 0x07, 3, &out);
     check(out.cross_count == 1, "冷却期内不重复计", out.cross_count, 1);
 
-    /* 冷却期过后（20 拍）再遇横线 -> 第 2 次 */
-    feed(&c, &cfg, 0x02, 25, &out);
+    /*
+     * 冷却期过后（20 拍）再遇横线 -> 第 2 次。
+     * ⚠️ 两次十字之间必须走够 CROSS_MIN_GAP_MM（300mm），否则会被里程检查判为
+     *    "同一处被数两次"而拒绝。60% 占空比约 5.4mm/拍 -> 喂 60 拍 ≈ 324mm。
+     *    （2026-12-16 加了里程合理性检查后，原来的 25 拍不够，测试一度失败。）
+     */
+    feed(&c, &cfg, 0x02, 60, &out);
     feed(&c, &cfg, 0x07, 3, &out);
     check(out.cross_count == 2, "冷却后第 2 次横线 -> 计数 2", out.cross_count, 2);
+
+    /*
+     * 防抖验证单独放在 test_debounce()（干净的 car 实例），
+     * 因为在 test_cross_count 里测会被前面累计的里程/冷却状态污染。
+     */
 }
 
 static void test_finish(void)
@@ -133,7 +143,7 @@ static void test_finish(void)
 
     feed(&c, &cfg, 0x02, 60, &out);
     feed(&c, &cfg, 0x07, 3, &out);      /* 第 1 次十字 */
-    feed(&c, &cfg, 0x02, 25, &out);
+    feed(&c, &cfg, 0x02, 60, &out);     /* 走够 300mm 里程间距 */
     feed(&c, &cfg, 0x07, 3, &out);      /* 第 2 次十字 */
     check(out.cross_count == 2, "已过第 2 次十字", out.cross_count, 2);
 
@@ -198,14 +208,82 @@ static void test_lost_line(void)
     check(out.state == CAR_BRAKE || out.state == CAR_DONE, "丢线 500ms 后安全停车", out.state, CAR_BRAKE);
 }
 
+/*
+ * 十字防抖：单拍毛刺不计数，连续 CROSS_CONFIRM_TICKS 拍才认定。
+ * （2026-12-16 加的——原来"边沿触发"时，单拍 10ms 毛刺就会误计数，
+ *   Codex 异常注入实测会让车提前 3.8 秒停在错误路段。）
+ * 用干净的 car 实例，避免被前面测试累计的里程/冷却状态污染。
+ */
+static void test_debounce(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+
+    printf("[十字防抖]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    feed(&c, &cfg, 0x02, 60, &out);     /* 先跑起来，过了软启动阶段 */
+
+    feed(&c, &cfg, 0x07, 1, &out);      /* 只喂 1 拍：不够确认 */
+    check(out.cross_count == 0, "单拍毛刺不计数", out.cross_count, 0);
+
+    feed(&c, &cfg, 0x07, 1, &out);      /* 凑够连续 2 拍 */
+    check(out.cross_count == 1, "连续 2 拍才认定", out.cross_count, 1);
+
+    /* 101 不算十字（Codex 实测：101 当十字会误识别） */
+    feed(&c, &cfg, 0x02, 100, &out);
+    feed(&c, &cfg, 0x05, 3, &out);
+    check(out.cross_count == 1, "101 不算十字", out.cross_count, 1);
+}
+
+/*
+ * 里程兜底：漏检第 2 次十字时车会一直跑（Codex 异常注入实测）。
+ * 兜底保证最坏情况是"停车位置不对罚 5s"，而不是跑到没电或超时。
+ */
+static void test_overshoot_fallback(void)
+{
+    car_t c;
+    car_cfg_t cfg;
+    car_out_t out;
+    int i;
+    int saw_brake;
+
+    printf("[里程兜底]\n");
+    car_default_cfg(&cfg);
+    car_init(&c, &cfg);
+    car_start(&c, &cfg);
+
+    /* 让"第 2 次十字"条件永远不触发，模拟漏检 */
+    cfg.dist_cross2_to_finish_mm = 1.0e9f;
+    cfg.use_cross_anchor = 1;
+
+    saw_brake = 0;
+    for (i = 0; i < 3000; i++) {
+        car_step(&c, &cfg, 0x02, DT, &out);
+        if (out.state == CAR_BRAKE || out.state == CAR_DONE) {
+            saw_brake = 1;
+            break;
+        }
+    }
+    check(saw_brake == 1, "漏检十字时里程兜底强制停车", out.state, CAR_BRAKE);
+    check(out.cross_count == 0, "全程没遇到十字（喂的是 010）", out.cross_count, 0);
+    printf("       兜底触发时里程 %.0f mm（一圈 %.0f + 兜底 %.0f）\n",
+           out.dist_mm, cfg.dist_total_lap_mm, cfg.overshoot_limit_mm);
+}
+
 int main(void)
 {
     printf("==== car_fsm 自测 ====\n");
     test_idle();
     test_run_direction();
     test_cross_count();
+    test_debounce();
     test_finish();
     test_lost_line();
+    test_overshoot_fallback();
     printf("---- %d passed, %d failed ----\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

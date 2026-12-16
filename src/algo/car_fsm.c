@@ -19,11 +19,14 @@ void car_default_cfg(car_cfg_t *cfg)
     cfg->pwm_max = MOTOR_PWM_MAX;
     cfg->slew_ramp = SPEED_RAMP_PER_TICK;
 
+    cfg->cross_confirm_ticks = CROSS_CONFIRM_TICKS;
     cfg->cross_cooldown_ticks = 20;                    /* 200ms 冷却 */
+    cfg->cross_min_gap_mm = CROSS_MIN_GAP_MM;
     cfg->use_cross_anchor = 1;                         /* 默认用第 2 次十字定位 */
     cfg->dist_cross2_to_finish_mm = DIST_CROSS2_TO_FINISH_MM;
     cfg->dist_total_lap_mm = TRACK_LENGTH_MM;
     cfg->stop_offset_mm = STOP_OFFSET_MM;
+    cfg->overshoot_limit_mm = OVERSHOOT_LIMIT_MM;
     cfg->brake_dist_mm = BRAKE_DIST_MM;
     cfg->brake_hold_ticks = 30;                        /* 刹车保持 300ms */
     cfg->lost_stop_ticks = 50;                         /* 丢线 500ms 就安全停车 */
@@ -38,8 +41,10 @@ static void car_reset_run_vars(car_t *c, const car_cfg_t *cfg)
     odometer_reset(&c->odo);
 
     c->cross_count = 0;
+    c->cross_ticks = 0;
     c->in_cross = 0;
     c->cross_cooldown = 0;
+    c->last_cross_dist = 0.0f;
     c->dist_since_cross2 = 0.0f;
     c->cross2_seen = 0;
     c->last_error = 0.0f;
@@ -56,8 +61,10 @@ void car_init(car_t *c, const car_cfg_t *cfg)
 
     c->state = CAR_IDLE;
     c->cross_count = 0;
+    c->cross_ticks = 0;
     c->in_cross = 0;
     c->cross_cooldown = 0;
+    c->last_cross_dist = 0.0f;
     c->dist_since_cross2 = 0.0f;
     c->cross2_seen = 0;
     c->last_error = 0.0f;
@@ -111,21 +118,50 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
     /* ================= CAR_RUN ================= */
     st = line_classify(mask);
 
-    /* ---- 十字：边沿计数 + 冷却 ---- */
+    /*
+     * ---- 十字：连续 N 拍确认 + 冷却 + 里程间距检查 ----
+     *
+     * 三重保护（2026-12-16 Codex 异常注入实测后加的）：
+     *   1. 连续 CROSS_CONFIRM_TICKS 拍才认定 —— 原来"边沿触发"时，
+     *      直道误读一次 10ms 毛刺就会多计一次十字，车提前 3.8 秒停在错误路段
+     *   2. 冷却 200ms —— 同一处横线不会被数两次
+     *   3. 里程间距 > CROSS_MIN_GAP_MM —— 间距太近说明是误识别
+     *
+     * CROSS_CONFIRM_TICKS 取 2 而不是 3：
+     *   车速 0.9 m/s 时压过 18mm 横线只有 20ms = 2 拍，取 3 会漏检；
+     *   车速 0.63 m/s 时有 2.86 拍，取 2 仍能可靠识别。
+     */
     if (c->cross_cooldown > 0) {
         c->cross_cooldown--;
     }
     if (st == LINE_CROSS) {
-        if (!c->in_cross && c->cross_cooldown == 0) {
-            c->cross_count++;
-            c->cross_cooldown = cfg->cross_cooldown_ticks;
-            if (c->cross_count == 2) {
-                c->cross2_seen = 1;
-                c->dist_since_cross2 = 0.0f;
-            }
+        if (c->cross_ticks < 255) {
+            c->cross_ticks++;
         }
-        c->in_cross = 1;
+        if (c->cross_ticks >= cfg->cross_confirm_ticks && !c->in_cross) {
+            int ok;
+
+            ok = 1;
+            if (c->cross_cooldown > 0) {
+                ok = 0;
+            }
+            if (c->cross_count > 0 &&
+                (c->odo.dist_mm - c->last_cross_dist) < cfg->cross_min_gap_mm) {
+                ok = 0;               /* 间距太近：同一处被数两次 */
+            }
+            if (ok) {
+                c->cross_count++;
+                c->last_cross_dist = c->odo.dist_mm;
+                c->cross_cooldown = cfg->cross_cooldown_ticks;
+                if (c->cross_count == 2) {
+                    c->cross2_seen = 1;
+                    c->dist_since_cross2 = 0.0f;
+                }
+            }
+            c->in_cross = 1;
+        }
     } else {
+        c->cross_ticks = 0;
         c->in_cross = 0;
     }
 
@@ -194,6 +230,18 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
         }
     }
 
+    /*
+     * ---- 兜底：里程明显超过一圈还没停 ----
+     * 触发场景：漏检第 2 次十字（Codex 异常注入实测会让车越过终点一直跑，
+     * 最后靠丢线才停）。有了这道兜底，最坏情况是停车位置不对（罚 5s），
+     * 而不是跑到没电或超时。
+     */
+    if (c->state == CAR_RUN &&
+        c->odo.dist_mm >= cfg->dist_total_lap_mm + cfg->overshoot_limit_mm) {
+        c->state = CAR_BRAKE;
+        c->brake_ticks = 0;
+    }
+
     /* ---- 丢线超时：安全停车 ---- */
     if (c->state == CAR_RUN && c->lost_ticks >= cfg->lost_stop_ticks) {
         c->state = CAR_BRAKE;
@@ -206,4 +254,13 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
         out->left_pwm = 0;
         out->right_pwm = 0;
     }
+
+    /*
+     * ⚠️ out->cross_count 必须在函数【结尾】再同步一次。
+     * 开头那次赋值反映的是"这一拍开始时"的计数，会比实际滞后一拍——
+     * 2026-12-16 写防抖测试时发现的：十字恰好在这一拍被确认，
+     * 调用方读到的却还是旧值。
+     */
+    out->cross_count = c->cross_count;
+    out->dist_mm = c->odo.dist_mm;
 }

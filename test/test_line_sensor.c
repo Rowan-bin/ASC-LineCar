@@ -31,7 +31,12 @@ static void test_classify(void)
     check(line_classify(0x01) == LINE_HARD_LEFT,  "100 -> HARD_LEFT",  line_classify(0x01), LINE_HARD_LEFT);
     check(line_classify(0x04) == LINE_HARD_RIGHT, "001 -> HARD_RIGHT", line_classify(0x04), LINE_HARD_RIGHT);
     check(line_classify(0x07) == LINE_CROSS,      "111 -> CROSS",      line_classify(0x07), LINE_CROSS);
-    check(line_classify(0x05) == LINE_CROSS,      "101 -> CROSS",      line_classify(0x05), LINE_CROSS);
+    /*
+     * 101（左右压线、中间没压）按丢线处理，不算十字。
+     * 2026-12-16 Codex 异常注入实测：101 当十字时，直道误读一次 10ms 毛刺
+     * 就会多计一次十字 -> 车提前 3.8 秒停在错误路段。
+     */
+    check(line_classify(0x05) == LINE_LOST,       "101 -> LOST（不算十字）", line_classify(0x05), LINE_LOST);
 }
 
 static void test_error(void)

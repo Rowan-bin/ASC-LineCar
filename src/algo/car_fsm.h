@@ -56,8 +56,10 @@ typedef struct {
     odometer_t odo;
 
     int cross_count;        /* 已确认的十字次数 */
+    int cross_ticks;        /* 连续处于 CROSS 的拍数（防抖用） */
     int in_cross;           /* 上一拍是否处于 CROSS（用于边沿检测） */
     int cross_cooldown;     /* 冷却剩余拍数 */
+    float last_cross_dist;  /* 上一次确认十字时的里程（间距合理性检查） */
 
     float dist_since_cross2;/* 第 2 次十字之后累计的里程 */
     int cross2_seen;        /* 是否已经过第 2 次十字 */
@@ -80,7 +82,9 @@ typedef struct {
     int pwm_max;
     int slew_ramp;
 
+    int cross_confirm_ticks;    /* 连续多少拍处于 CROSS 才认定（防毛刺） */
     int cross_cooldown_ticks;
+    float cross_min_gap_mm;     /* 两次十字的最小里程间距（太近说明同一处被数两次） */
     /*
      * 终点定位方式：
      *   1 = 用「第 2 次十字」当基准（3 路探头才有 111 判据）
@@ -91,6 +95,7 @@ typedef struct {
     float dist_cross2_to_finish_mm; /* 第 2 次 111 检测点 -> 车头冲线点 */
     float dist_total_lap_mm;        /* 无十字定位时：整圈里程 */
     float stop_offset_mm;           /* 目标停车点：冲线后多少 mm */
+    float overshoot_limit_mm;       /* 里程兜底：超过一圈这么多还没停就强制刹车 */
     float brake_dist_mm;            /* 从开始刹车到停稳的距离（上车实测，仿真里由惯性决定） */
     int brake_hold_ticks;
     int lost_stop_ticks;

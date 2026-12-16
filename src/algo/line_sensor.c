@@ -59,7 +59,7 @@ line_state_t line_classify(sensor_mask_t mask)
     case 0x03: return LINE_LEFT;        /* 110 左+中 */
     case 0x06: return LINE_RIGHT;       /* 011 中+右 */
     case 0x02: return LINE_CENTER;      /* 010 只有中 */
-    case 0x05: return LINE_CROSS;       /* 101 左右压线中间没压：按横线处理（接缝 / 十字边缘） */
+    case 0x05: return LINE_LOST;        /* 101：按丢线处理（见 line_sensor.h 说明） */
     default:   return LINE_LOST;
     }
 }
