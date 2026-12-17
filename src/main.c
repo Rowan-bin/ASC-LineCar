@@ -45,7 +45,9 @@ static car_out_t xdata g_out;
 void main(void)
 {
     sensor_mask_t mask;
-    unsigned char led;
+#if BOARD == BOARD_DEMO
+    unsigned char led;       /* 只在实验板用（LED 显示），车用板型下不声明 */
+#endif
 
     /*
      * ---- 初始化：顺序有讲究 ----

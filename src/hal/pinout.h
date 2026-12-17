@@ -22,7 +22,19 @@
 #define BOARD_MAIN   2
 
 #ifndef BOARD
-#define BOARD        BOARD_DEMO
+/*
+ * ⚠️ 默认【车用 BOARD_MAIN】。2026-12-17 从 BOARD_DEMO 改过来。
+ *
+ * 【为什么】实验板已经验证完（定时器 / 状态机 / PWM 三项），重心转到主控板。
+ * 如果默认还是 BOARD_DEMO，直接烧到主控板会出事：
+ *   - P1.0 / P1.1 被当成 PWM 输出（实验板 ULN2003 的接法）
+ *   - main.c 里的 LED 显示代码会【整口写 P2】，
+ *     而主控板的 P2.0 / P2.1 是 BIN2 / STBY —— 会误动电机
+ *   （Codex 2026-12-17 复核时专门警告过这一点。）
+ *
+ * 【要烧实验板时】把下面改成 BOARD_DEMO 再编译。
+ */
+#define BOARD        BOARD_MAIN
 #endif
 
 #if BOARD == BOARD_DEMO

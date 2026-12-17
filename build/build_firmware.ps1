@@ -68,11 +68,25 @@ foreach ($f in $files) {
     # C51 refuses an absolute source path (C318 can't open file), so the source
     # is passed relative to the build dir. OBJECT()/PRINT() redirect the output
     # into obj\; without them the OBJ lands next to the source and pollutes src\.
-    & $c51 $srcfile $inc "OBJECT($obj)" "PRINT($lst)"
-    if ($LASTEXITCODE -ne 0) {
+    #
+    # ⚠️ C51 returns a NON-ZERO exit code when there are warnings, so do not
+    # judge by $LASTEXITCODE -- only "*** ERROR" means the compile really
+    # failed. (Same trap as BL51's L1/L2 below.) Warnings are printed instead,
+    # so they actually get read.
+    $ErrorActionPreference = 'Continue'
+    $ccLog = & $c51 $srcfile $inc "OBJECT($obj)" "PRINT($lst)" 2>&1 | Out-String
+    $ErrorActionPreference = 'Stop'
+
+    if ($ccLog -match '\*\*\* ERROR') {
+        Write-Host $ccLog
         Write-Host ("COMPILE FAILED: " + $f) -ForegroundColor Red
         exit 1
     }
+
+    $ccLog -split "`r?`n" | Where-Object { $_ -match 'WARNING' } | ForEach-Object {
+        Write-Host ("  " + $_.Trim())
+    }
+
     $objs += $obj
 }
 
