@@ -85,6 +85,23 @@ typedef struct {
     float max_err_mm;
     int   cross_count;
     float past_p_mm;
+    /*
+     * 原始读数里 111 的最长连续拍数（注入之前统计）。
+     * 【用途】验证几何推导 —— 探头排横向排列，过横线时沿行驶方向只有线宽 18mm：
+     *   360 mm/s -> 18/360 = 50 ms ≈ 5 拍
+     *   540 mm/s -> 18/540 = 33 ms ≈ 3.3 拍
+     *   900 mm/s -> 18/900 = 20 ms ≈ 2 拍
+     * 若实测明显大于这些值，说明推导错了（2026-12-17 我在这上面错了两次，
+     * 所以改成让仿真输出实测值，而不是靠手算）。
+     */
+    int   max_cross_run;
+    /*
+     * 停车位置的另外两个判据（2026-12-17 加严）。
+     * 【为什么需要】只查 past_p_mm（x 坐标差）不够：车头如果拐到别处去了，
+     * 只要 x 碰巧落在 P 之后 0~500mm 就会被判"合格"，但它其实已经跑出赛道。
+     */
+    float nose_off_y_mm;    /* 车头偏离 P~Q 直道中心线多少 mm */
+    float heading_cos;      /* 车头朝向的 cos，>0 表示朝 +x（冲线方向） */
 } lap_result_t;
 
 /*
@@ -105,9 +122,11 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
     int tick;
     float err;
     float nose_x;
+    float nose_y;
     int glitch_done;
     int miss_done;
     int miss_ticks;
+    int run111;             /* 当前连续 111 的拍数（诊断用） */
 
     track_init();
     line_sensor_set_count(sc->sensor_count);
@@ -123,17 +142,33 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
     cfg.speed_straight = sc->speed_straight;
     cfg.speed_curve = sc->speed_curve;
     cfg.use_cross_anchor = (sc->sensor_count == 3) ? 1 : 0;
+    cfg.lost_stop_ticks = 50;      /* 显式固定，不受 config.h 的调试值影响 */
     car_init(&car, &cfg);
     car_start(&car, &cfg);
 
     r->off_ticks = 0;
     r->max_err_mm = 0.0f;
+    r->max_cross_run = 0;
     glitch_done = 0;
     miss_done = 0;
     miss_ticks = 0;
+    run111 = 0;
 
     for (tick = 0; tick < MAX_TICKS; tick++) {
         mask = vehicle_read_sensors(&veh);
+
+        /*
+         * 统计【原始读数】的 111 连续拍数 —— 必须放在注入之前，
+         * 否则注入会人为改掉 mask，统计到的就不是真实几何了。
+         */
+        if (mask == 0x07) {
+            run111++;
+            if (run111 > r->max_cross_run) {
+                r->max_cross_run = run111;
+            }
+        } else {
+            run111 = 0;
+        }
 
         /* ---- 异常注入 ---- */
         if (inject == INJ_GLITCH_101 && !glitch_done && tick == 300) {
@@ -159,18 +194,23 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
             /*
              * 2026-12-17 修正（Codex 复核发现，我独立复现）：
              *
-             * 旧条件只判 cross_count == 1，但 111 会持续约 12 拍
-             * （线宽 18 + 探头排宽 26 = 44mm，除以车速），而 cross_count
-             * 在第 2 拍就变成 1 —— 于是注入在【第一次十字的尾部】就触发，
-             * 屏蔽掉的是第一次，第二次照常计数。
+             * 旧条件只判 cross_count == 1，而 111 会持续好几拍
+             * （18mm / 车速：360mm/s 时约 5 拍），cross_count 在第 2 拍就变成 1 ——
+             * 于是注入在【第一次十字的尾部】就触发，屏蔽掉的是第一次，
+             * 第二次照常计数。
              *
              * 结果就是测试报告里那句自相矛盾的 "漏检第 2 十字: OK 十字 2"：
              * 既然漏检了，为什么还数到两次？因为根本没漏检。
              *
              * 加上"距上次十字 >= cross_min_gap_mm"后，只有状态机真正会
              * 接受为第 2 次的那次 111 才会被屏蔽。
+             *
+             * ⚠️ 这里原先的注释写的是"111 持续约 12 拍（18+26=44mm）"，
+             *    几何推导是【错的】：探头排横向排列，26mm 是横向尺寸，
+             *    沿行驶方向只有线宽 18mm。结论（注入打在尾部）碰巧对，
+             *    但依据是假的。实际拍数由 max_cross_run 诊断输出。
              */
-            miss_ticks = 40;       /* 400ms，远超 111 的约 12 拍 */
+            miss_ticks = 40;       /* 400ms，远超 111 的实际拍数 */
             miss_done = 1;
             mask = 0x02;
         }
@@ -195,7 +235,10 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
     r->real_dist_mm = veh.real_dist_mm;
     r->cross_count = out.cross_count;
     nose_x = veh.x + NOSE_AHEAD_MM * (float)cos((double)veh.theta);
+    nose_y = veh.y + NOSE_AHEAD_MM * (float)sin((double)veh.theta);
     r->past_p_mm = nose_x - TRACK_P_X;
+    r->nose_off_y_mm = (float)fabs((double)(nose_y - TRACK_P_Y));
+    r->heading_cos = (float)cos((double)veh.theta);
 
     /* ---- 判定：只有正常完赛才 OK ---- */
     r->status = LAP_OK;
@@ -225,6 +268,23 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
         }
         if (r->status == LAP_OK &&
             (r->past_p_mm < 0.0f || r->past_p_mm > STOP_LIMIT_MM)) {
+            r->status = LAP_BAD_STOP_POS;
+        }
+        /*
+         * ⚠️ 2026-12-17 加严：光查 x 坐标差不够。
+         *
+         * 车头如果拐到别处去了，只要 x 碰巧落在 P 之后 0~500mm 就会被判合格，
+         * 但它其实已经跑出赛道。所以必须同时确认：
+         *   - 车头还在 P~Q 直道附近（|y - P_y| <= 40mm）
+         *   - 车头朝向冲线方向（cos(theta) > 0）
+         *
+         * Codex 的独立判据用的就是这个组合（16 个顺序检查点 + zone 判定），
+         * 他指出我的 past_p_mm 单判据会放过"车已经拐走"的情况。
+         */
+        if (r->status == LAP_OK && r->nose_off_y_mm > 40.0f) {
+            r->status = LAP_BAD_STOP_POS;
+        }
+        if (r->status == LAP_OK && r->heading_cos <= 0.0f) {
             r->status = LAP_BAD_STOP_POS;
         }
     }
@@ -352,10 +412,58 @@ int main(void)
     main_ok = 1;
     for (ci = 0; ci < N_CFG; ci++) {
         run_lap(&CONFIGS[ci], 0.0f, 0.0f, 1.00f, INJ_NONE, &r);
-        printf("  %-12s %-12s 用时 %5.2fs 十字 %d 偏离 %5.1fmm 过P %+5.0fmm\n",
+        printf("  %-12s %-12s 用时 %5.2fs 十字 %d 偏离 %5.1fmm 过P %+5.0fmm 111最长 %d 拍\n",
                CONFIGS[ci].name, status_name(r.status), r.time_s,
-               r.cross_count, r.max_err_mm, r.past_p_mm);
+               r.cross_count, r.max_err_mm, r.past_p_mm, r.max_cross_run);
         if (r.status != LAP_OK) main_ok = 0;
+    }
+
+    /*
+     * ---- 111 持续拍数：用仿真实测验证几何推导 ----
+     *
+     * 推导：探头排横向排列（垂直于行驶方向），三个探头在同一纵向位置，
+     * 横线也是横向的 -> 车只需走完【线宽】，沿行驶方向没有探头排宽。
+     *   理论拍数 = 线宽 / 车速 / 控制周期
+     *
+     * ⚠️ 2026-12-17 我在这上面错了两次（先写对 18mm，后"自我纠正"成 44mm，
+     *    Codex 指出 26mm 是横向尺寸）。所以不再靠手算，直接让仿真报数，
+     *    实测明显偏离理论值就说明推导有问题。
+     */
+    printf("\n【111 持续拍数】验证「沿行驶方向只有线宽 %.0f mm」的推导\n",
+           2.0f * TRACK_HALF_WIDTH_MM);
+    printf("  %-12s %8s %14s %8s\n", "配置", "车速", "理论", "实测");
+    for (ci = 0; ci < N_CFG; ci++) {
+        float v_mm_s;
+        float theory_ms;
+        int theory_ticks;
+
+        run_lap(&CONFIGS[ci], 0.0f, 0.0f, 1.00f, INJ_NONE, &r);
+
+        v_mm_s = CONFIGS[ci].mm_s_at_full * (float)CONFIGS[ci].speed_straight / 100.0f;
+        theory_ms = 2.0f * TRACK_HALF_WIDTH_MM / v_mm_s * 1000.0f;
+        theory_ticks = (int)(theory_ms / (float)CTRL_PERIOD_MS + 0.5f);
+
+        printf("  %-12s %5.0f mm/s %5.1f ms=%2d拍 %4d 拍%s\n",
+               CONFIGS[ci].name, v_mm_s, theory_ms, theory_ticks, r.max_cross_run,
+               (r.max_cross_run <= theory_ticks + 1) ? "" : "  <-- 偏大，推导存疑");
+    }
+
+    /*
+     * ---- 判据余量：验证加严的停车判据真的在起作用 ----
+     *
+     * 2026-12-17 加了两个判据（车头偏离直道 <= 40mm、朝向 cos > 0）。
+     * 加严后全部用例仍然通过 —— 但这可能只是"车本来就停在直道上"，
+     * 新判据没机会起作用。这里打印实际值，看离阈值还有多远：
+     *   - 若实测值远小于 40mm，说明正常停车确实很正，判据是"防未来"
+     *   - 若实测值贴近 40mm，说明判据在边缘，需要重新审视
+     */
+    printf("\n【判据余量】停车时车头偏离 P~Q 直道中心线（阈值 40mm）\n");
+    printf("  %-12s %12s %12s %10s\n", "配置", "偏离直道", "朝向cos", "判定");
+    for (ci = 0; ci < N_CFG; ci++) {
+        run_lap(&CONFIGS[ci], 0.0f, 0.0f, 1.00f, INJ_NONE, &r);
+        printf("  %-12s %9.1f mm %10.3f %10s\n",
+               CONFIGS[ci].name, r.nose_off_y_mm, r.heading_cos,
+               (r.nose_off_y_mm <= 40.0f && r.heading_cos > 0.0f) ? "合格" : "不合格");
     }
 
     /* ---- 发车偏差扫描 ---- */

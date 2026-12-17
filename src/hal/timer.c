@@ -14,6 +14,10 @@
 #include <reg52.h>
 
 volatile unsigned char g_tick_100us = 0;
+volatile unsigned char g_ctrl_flag = 0;
+
+/* 10ms 周期的分频计数（中断里自增，满 CTRL_TICKS 置标志） */
+static unsigned char s_ctrl_cnt = 0;
 
 void timer0_init(void)
 {
@@ -23,6 +27,8 @@ void timer0_init(void)
     TL0 = (unsigned char)(T0_RELOAD & 0xFF);
 
     g_tick_100us = 0;
+    g_ctrl_flag = 0;
+    s_ctrl_cnt = 0;
 
     ET0 = 1;
     TR0 = 1;
@@ -50,4 +56,11 @@ void timer0_isr(void) interrupt 1
      *    只做自增和两次比较，不要在里面做除法或浮点。
      */
     pwm_tick();
+
+    /* 每 CTRL_TICKS 次（= 10ms）通知主循环跑一拍 */
+    s_ctrl_cnt++;
+    if (s_ctrl_cnt >= CTRL_TICKS) {
+        s_ctrl_cnt = 0;
+        g_ctrl_flag = 1;
+    }
 }

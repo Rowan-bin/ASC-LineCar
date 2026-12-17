@@ -30,9 +30,17 @@ Set-Location $out
 # ---- source list (relative to src\) ----
 # Add new files here; the script compiles them and collects the OBJs.
 $files = @(
+    'algo\line_sensor.c',
+    'algo\pid.c',
+    'algo\motor_mix.c',
+    'algo\odometer.c',
+    'algo\car_fsm.c',
     'hal\timer.c',
+    'hal\pwm_calc.c',
     'hal\pwm.c',
+    'hal\key_calc.c',
     'hal\motor.c',
+    'hal\gpio.c',
     'main.c'
 )
 
@@ -43,7 +51,10 @@ Remove-Item (Join-Path $out  'firmware')     -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $out  'firmware.M51') -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $out  'firmware.hex') -ErrorAction SilentlyContinue
 
-$inc  = "INCDIR($src)"
+# INCDIR must cover both src\ (config.h) and src\algo\ (line_sensor.h, car_fsm.h).
+# car_fsm.c used to find line_sensor.h because they sit in the same directory,
+# so this only broke once hal\gpio.c started including it.
+$inc  = "INCDIR($src;$src\algo)"
 $objs = @()
 
 foreach ($f in $files) {
@@ -74,10 +85,41 @@ Write-Host "=== link ===" -ForegroundColor Cyan
 # here (some algo functions are not reachable from main). Judge by the output
 # file instead, and let a real ERROR show up as a missing M51.
 $objlist = $objs -join ','
-cmd /c "$bl51 $objlist TO firmware"
+
+# Capture BL51 output so we can inspect it. ErrorActionPreference has to be
+# Continue while doing this: with 'Stop', the native command's stderr (which
+# is where BL51 writes its warnings) is turned into a terminating error.
+$ErrorActionPreference = 'Continue'
+$linkLog = cmd /c "$bl51 $objlist TO firmware" 2>&1 | Out-String
+$ErrorActionPreference = 'Stop'
+
 if (-not (Test-Path (Join-Path $out 'firmware.M51'))) {
+    Write-Host $linkLog
     Write-Host "LINK FAILED" -ForegroundColor Red
     exit 1
+}
+
+# L1/L2 (unresolved external symbol) are FATAL even though BL51 still emits an
+# M51 and OH51 still produces a hex: the call sites resolve to nothing, so the
+# firmware burns and runs but the feature silently does nothing.
+#
+# 2026-12-17: pwm_calc.c and key_calc.c were missing from the file list after
+# pwm.c/gpio.c were switched to call them. The build reported 0 ERROR, produced
+# a hex, and the code size even dropped 89 bytes -- only reading the warnings
+# revealed it. That is why this check exists.
+#
+# L16 (UNCALLED SEGMENT) is NOT fatal: it just means a function is linked but
+# never called, which is expected while the firmware is being assembled.
+if ($linkLog -match 'UNRESOLVED EXTERNAL') {
+    Write-Host $linkLog
+    Write-Host "LINK FAILED: unresolved external symbols (see log above)" -ForegroundColor Red
+    exit 1
+}
+
+# Always surface the link summary (Program Size, warning list). Swallowing it is
+# how the missing pwm_calc.c/key_calc.c went unnoticed for one build.
+$linkLog -split "`r?`n" | Where-Object { $_ -match 'Program Size|WARNING|ERROR' } | ForEach-Object {
+    Write-Host $_
 }
 
 Write-Host "=== to hex ===" -ForegroundColor Cyan

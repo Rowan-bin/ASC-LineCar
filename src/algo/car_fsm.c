@@ -29,7 +29,7 @@ void car_default_cfg(car_cfg_t *cfg)
     cfg->overshoot_limit_mm = OVERSHOOT_LIMIT_MM;
     cfg->brake_dist_mm = BRAKE_DIST_MM;
     cfg->brake_hold_ticks = 30;                        /* 刹车保持 300ms */
-    cfg->lost_stop_ticks = 50;                         /* 丢线 500ms 就安全停车 */
+    cfg->lost_stop_ticks = LOST_STOP_TICKS;            /* 丢线多久后安全停车 */
 
     /* ---- 第二级停车（漏检第 2 次十字时用第 1 次十字定位）---- */
     cfg->dist_cross1_to_finish_mm = DIST_CROSS1_TO_FINISH_MM;

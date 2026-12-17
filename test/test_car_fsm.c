@@ -191,6 +191,8 @@ static void test_lost_line(void)
 
     printf("[丢线处理]\n");
     car_default_cfg(&cfg);
+    /* 显式固定 50，不受 config.h 里 LOST_STOP_TICKS 调试值影响 */
+    cfg.lost_stop_ticks = 50;
     car_init(&c, &cfg);
     car_start(&c, &cfg);
 
