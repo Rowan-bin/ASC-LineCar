@@ -55,14 +55,32 @@ typedef struct {
     motor_slew_t slew;
     odometer_t odo;
 
-    int cross_count;        /* 已确认的十字次数 */
+    /*
+     * ⚠️ 2026-12-18 语义变更：cross_count 现在是【原始 111 事件数】，
+     *    不再等于"可信的十字次数"。定位改用下面两个 anchor。
+     *
+     * 【为什么改】旧逻辑"先计数、后用窗口筛第二级"，假事件会把 cross_count
+     *   推到 2 并触发 cross2_seen，于是用假位置当停车基准：
+     *     - 起步后连续两拍假 111 -> 0/45
+     *     - 里程 1650mm 处连续两拍假 111 -> 0/45
+     *   都是"假十字被当成第 2 次十字"，后果是早停（车头没过线 = 计时没结束）。
+     */
+    int cross_count;        /* 原始 111 事件数（含不可信的） */
     int cross_ticks;        /* 连续处于 CROSS 的拍数（防抖用） */
     int in_cross;           /* 上一拍是否处于 CROSS（用于边沿检测） */
     int cross_cooldown;     /* 冷却剩余拍数 */
-    float last_cross_dist;  /* 上一次确认十字时的里程（间距合理性检查） */
+    float last_cross_dist;  /* 上一次【原始事件】时的里程（间距合理性检查） */
+
+    /*
+     * 可信定位里程。< 0 表示"还没定位"。
+     * 只有落在可信窗口内的事件才会写进来 —— 假事件不更新定位。
+     * 两个窗口互不重叠，所以同一个事件不会同时匹配两个。
+     */
+    float cross1_anchor;    /* 十字1 可信定位里程 */
+    float cross2_anchor;    /* 十字2 可信定位里程 */
 
     float dist_since_cross2;/* 第 2 次十字之后累计的里程 */
-    int cross2_seen;        /* 是否已经过第 2 次十字 */
+    int cross2_seen;        /* 镜像 cross2_anchor >= 0（保留给旧测试） */
 
     /*
      * 第 1 次十字之后累计的里程（第二级停车用）。
@@ -112,8 +130,23 @@ typedef struct {
     /* ---- 第二级停车：漏检第 2 次十字时用第 1 次十字定位（2026-12-17 新增）---- */
     float dist_cross1_to_finish_mm; /* 第 1 次 111 检测点 -> 车头冲线点 = 1488 + 2444 */
     float stop_offset_backup_mm;    /* 第二级的停车偏移（可用窗口比第一级窄） */
-    float cross1_dist_min_mm;       /* 第 1 次十字里程低于它视为误识别，不启用第二级 */
-    float cross1_dist_max_mm;       /* 第 1 次十字里程高于它视为误识别，不启用第二级 */
+    float cross1_dist_min_mm;       /* 十字1 可信窗口下限 */
+    float cross1_dist_max_mm;       /* 十字1 可信窗口上限 */
+
+    /*
+     * ---- 十字2 可信窗口（2026-12-18 新增）----
+     * 推导（参考赛道）：十字2 检测点理论里程 = 974 + 1488 = 2462mm
+     *   下限：触发点必须晚于冲线点 -> anchor + 2694 > 4906 -> anchor > 2212，
+     *         留 38mm 余量 -> 2250
+     *   上限：触发点必须早于冲线+500 -> anchor + 2694 < 5406 -> anchor < 2712，
+     *         留 12mm 余量 -> 2700
+     *
+     * ⚠️ 这两个值硬编码依赖参考赛道几何，正式赛道不同必须重调。
+     *    （和 cross1 窗口一样 —— 这就是"正式赛道是否保证两次十字、间距多少"
+     *     必须问学长的原因。）
+     */
+    float cross2_dist_min_mm;
+    float cross2_dist_max_mm;
 
     float mm_s_at_full;     /* 占空比 100% 的线速度 */
 } car_cfg_t;

@@ -36,6 +36,8 @@ void car_default_cfg(car_cfg_t *cfg)
     cfg->stop_offset_backup_mm = STOP_OFFSET_BACKUP_MM;
     cfg->cross1_dist_min_mm = CROSS1_DIST_MIN_MM;
     cfg->cross1_dist_max_mm = CROSS1_DIST_MAX_MM;
+    cfg->cross2_dist_min_mm = CROSS2_DIST_MIN_MM;
+    cfg->cross2_dist_max_mm = CROSS2_DIST_MAX_MM;
 
     cfg->mm_s_at_full = SPEED_MM_S_AT_FULL;
 }
@@ -51,6 +53,8 @@ static void car_reset_run_vars(car_t *c, const car_cfg_t *cfg)
     c->in_cross = 0;
     c->cross_cooldown = 0;
     c->last_cross_dist = 0.0f;
+    c->cross1_anchor = -1.0f;        /* < 0 表示"还没定位" */
+    c->cross2_anchor = -1.0f;
     c->dist_since_cross2 = 0.0f;
     c->cross2_seen = 0;
     c->dist_since_cross1 = 0.0f;
@@ -72,6 +76,8 @@ void car_init(car_t *c, const car_cfg_t *cfg)
     c->in_cross = 0;
     c->cross_cooldown = 0;
     c->last_cross_dist = 0.0f;
+    c->cross1_anchor = -1.0f;        /* < 0 表示"还没定位" */
+    c->cross2_anchor = -1.0f;
     c->dist_since_cross2 = 0.0f;
     c->cross2_seen = 0;
     c->dist_since_cross1 = 0.0f;
@@ -158,16 +164,40 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
                 ok = 0;               /* 间距太近：同一处被数两次 */
             }
             if (ok) {
-                c->cross_count++;
-                c->last_cross_dist = c->odo.dist_mm;
+                float d;
+
+                d = c->odo.dist_mm;
+                c->cross_count++;              /* 原始事件照记（含不可信的） */
+                c->last_cross_dist = d;
                 c->cross_cooldown = cfg->cross_cooldown_ticks;
-                if (c->cross_count == 1) {
-                    c->dist_since_cross1 = 0.0f;   /* 第二级停车的里程基准 */
-                }
-                if (c->cross_count == 2) {
-                    c->cross2_seen = 1;
+
+                /*
+                 * ⚠️ 2026-12-18 关键改动：【先判窗口，再更新定位】。
+                 *
+                 * 旧逻辑"先计数、后用窗口筛第二级"，假事件会把 cross_count 推到 2
+                 * 并触发 cross2_seen，于是拿假位置当停车基准：
+                 *   起步后连续两拍假 111 -> 0/45
+                 *   1650mm 处连续两拍假 111 -> 0/45
+                 * 后果都是早停（车头没过线 = 计时没结束）。
+                 *
+                 * 现在假事件只增加 cross_count，不改 anchor，定位不受影响。
+                 *
+                 * 【两个窗口都检查，而不是"先 cross1 后 cross2"】
+                 * 这样漏掉第一次十字时，第二次十字仍能独立定位
+                 * （旧逻辑漏 cross1 就只能靠整圈兜底，30/45）。
+                 * 两个窗口互不重叠，同一个事件不会同时匹配两个。
+                 */
+                if (c->cross1_anchor < 0.0f &&
+                    d >= cfg->cross1_dist_min_mm && d <= cfg->cross1_dist_max_mm) {
+                    c->cross1_anchor = d;
+                    c->dist_since_cross1 = 0.0f;
+                } else if (c->cross2_anchor < 0.0f &&
+                           d >= cfg->cross2_dist_min_mm && d <= cfg->cross2_dist_max_mm) {
+                    c->cross2_anchor = d;
                     c->dist_since_cross2 = 0.0f;
+                    c->cross2_seen = 1;
                 }
+                /* 落在窗口外 = 假事件：计数但不动定位 */
             }
             c->in_cross = 1;
         }
@@ -225,13 +255,15 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
      *           基准点离终点 2444mm，里程误差最小。
      *   第二级  cross1 定位（漏检 cross2）
      *           基准点远 1488mm，误差约大一倍，但远好于整圈里程。
-     *           只在 cross1 里程落在 [MIN, MAX] 内才启用，否则视为误识别
-     *           （推导见 config.h 的 CROSS1_DIST_MIN/MAX_MM）。
-     *   第三级  整圈里程兜底（两个十字都不可用）
+     *   第三级  整圈里程兜底（两个十字都没定位）
      *           基准是 4906mm，精度最差，但保证车一定会停。
      *
-     * 三级【互斥】：cross2_seen 成立走第一级；否则第二级有资格就走第二级；
-     * 两者都不成立才落到第三级。
+     * 三级【互斥】：cross2_anchor >= 0 走第一级；否则 cross1_anchor >= 0
+     * 走第二级；两者都没有才落到第三级。
+     *
+     * ⚠️ 2026-12-18：判据从 "cross2_seen / cross_count==1 + 窗口" 改成
+     *    "anchor >= 0"。anchor 只在事件落在可信窗口内才写，假事件不会
+     *    让车提前停车（旧的 0/45 场景）。
      *
      * ⚠️ 为什么删掉了原来那个独立的"超一圈就刹"兜底：
      *    第二级最大触发点 = 1249 + 4157 = 5406mm，而独立兜底在
@@ -239,7 +271,7 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
      *    上门槛架空。合并进第三级后三级严格互斥，不再互相干扰。
      */
     if (cfg->use_cross_anchor) {
-        if (c->cross2_seen) {
+        if (c->cross2_anchor >= 0.0f) {
             /* ---- 第一级：cross2 定位 ---- */
             c->dist_since_cross2 += c->odo.speed_mm_s * dt;
             if (c->dist_since_cross2 >=
@@ -247,10 +279,8 @@ void car_step(car_t *c, const car_cfg_t *cfg, sensor_mask_t mask, float dt, car_
                 c->state = CAR_BRAKE;
                 c->brake_ticks = 0;
             }
-        } else if (c->cross_count == 1 &&
-                   c->last_cross_dist >= cfg->cross1_dist_min_mm &&
-                   c->last_cross_dist <= cfg->cross1_dist_max_mm) {
-            /* ---- 第二级：cross1 定位（漏检 cross2）---- */
+        } else if (c->cross1_anchor >= 0.0f) {
+            /* ---- 第二级：cross1 定位（漏检 cross2，或 cross2 被判为假事件）---- */
             c->dist_since_cross1 += c->odo.speed_mm_s * dt;
             if (c->dist_since_cross1 >=
                     cfg->dist_cross1_to_finish_mm + cfg->stop_offset_backup_mm - cfg->brake_dist_mm) {

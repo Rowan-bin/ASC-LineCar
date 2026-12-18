@@ -96,6 +96,12 @@ typedef struct {
      */
     int   max_cross_run;
     /*
+     * 可信定位的个数（0/1/2）。
+     * ⚠️ 2026-12-18 批 3 之后 cross_count 是【原始事件数】（含假事件），
+     *    不能用来判"十字识别是否正确"—— 要用这个。
+     */
+    int   anchors_found;
+    /*
      * 停车位置的另外两个判据（2026-12-17 加严）。
      * 【为什么需要】只查 past_p_mm（x 坐标差）不够：车头如果拐到别处去了，
      * 只要 x 碰巧落在 P 之后 0~500mm 就会被判"合格"，但它其实已经跑出赛道。
@@ -234,6 +240,8 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
     r->time_s = (float)(tick + 1) * DT;
     r->real_dist_mm = veh.real_dist_mm;
     r->cross_count = out.cross_count;
+    r->anchors_found = (car.cross1_anchor >= 0.0f ? 1 : 0) +
+                       (car.cross2_anchor >= 0.0f ? 1 : 0);
     nose_x = veh.x + NOSE_AHEAD_MM * (float)cos((double)veh.theta);
     nose_y = veh.y + NOSE_AHEAD_MM * (float)sin((double)veh.theta);
     r->past_p_mm = nose_x - TRACK_P_X;
@@ -262,7 +270,8 @@ static void run_lap(const sim_cfg_t *sc, float lateral_mm, float angle_deg,
         if (sc->sensor_count == 3) {
             int expect_cross;
             expect_cross = (inject == INJ_MISS_CROSS2) ? 1 : 2;
-            if (r->cross_count != expect_cross) {
+            /* 用 anchors_found 而不是 cross_count：后者含假事件 */
+            if (r->anchors_found != expect_cross) {
                 r->status = LAP_CROSS_COUNT;
             }
         }

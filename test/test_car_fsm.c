@@ -141,11 +141,28 @@ static void test_finish(void)
     car_init(&c, &cfg);
     car_start(&c, &cfg);
 
-    feed(&c, &cfg, 0x02, 60, &out);
-    feed(&c, &cfg, 0x07, 3, &out);      /* 第 1 次十字 */
-    feed(&c, &cfg, 0x02, 60, &out);     /* 走够 300mm 里程间距 */
-    feed(&c, &cfg, 0x07, 3, &out);      /* 第 2 次十字 */
-    check(out.cross_count == 2, "已过第 2 次十字", out.cross_count, 2);
+    /*
+     * ⚠️ 2026-12-18 批 3 改了定位语义：十字事件必须落在【可信窗口】内才会被
+     * 采纳为定位基准（假事件只计数、不改 anchor）。
+     *   cross1 窗口 [800, 1249]，cross2 窗口 [2250, 2700]（推导见 config.h）
+     * 所以这里必须把两次十字喂在【真实赛道位置】上，不能随手喂 60 拍。
+     *
+     * 里程估算（60% 占空比、软启动 30 拍）：N 拍后 ≈ 84 + (N-30) x 5.4 mm
+     *   195 拍      -> 约  975 mm  （cross1 检测点理论值  974 mm）
+     *   再 275 拍   -> 约 2476 mm  （cross2 检测点理论值 2462 mm）
+     */
+    feed(&c, &cfg, 0x02, 195, &out);
+    feed(&c, &cfg, 0x07, 3, &out);      /* 第 1 次十字 -> cross1_anchor */
+    feed(&c, &cfg, 0x02, 275, &out);
+    feed(&c, &cfg, 0x07, 3, &out);      /* 第 2 次十字 -> cross2_anchor */
+
+    check(out.cross_count == 2, "已过 2 次十字事件", out.cross_count, 2);
+    check(c.cross1_anchor >= cfg.cross1_dist_min_mm &&
+          c.cross1_anchor <= cfg.cross1_dist_max_mm,
+          "cross1 落在可信窗口内", (long)c.cross1_anchor, 975);
+    check(c.cross2_anchor >= cfg.cross2_dist_min_mm &&
+          c.cross2_anchor <= cfg.cross2_dist_max_mm,
+          "cross2 落在可信窗口内", (long)c.cross2_anchor, 2476);
 
     /* 第 2 次十字后一直居中跑，应该在 2.37m 减去提前量处刹车 */
     saw_brake = 0;
@@ -263,8 +280,12 @@ static void test_overshoot_fallback(void)
     car_init(&c, &cfg);
     car_start(&c, &cfg);
 
-    /* 让"第 2 次十字"条件永远不触发，模拟漏检 */
-    cfg.dist_cross2_to_finish_mm = 1.0e9f;
+    /*
+     * ⚠️ 2026-12-18 批 3 之后，cfg.dist_cross2_to_finish_mm 改多大都不再起作用 ——
+     *    第一级是否生效看的是 cross2_anchor >= 0，不是这个距离。
+     *    这里全程喂 010，压根不产生十字事件，两个 anchor 都保持 -1，
+     *    所以自然落到第三级。
+     */
     cfg.use_cross_anchor = 1;
 
     saw_brake = 0;
@@ -306,10 +327,11 @@ static void test_second_level_stop(void)
 
     feed(&c, &cfg, 0x02, 180, &out);    /* 里程约 894mm */
     feed(&c, &cfg, 0x07, 3, &out);       /* 第 1 次十字 */
-    check(out.cross_count == 1, "已过第 1 次十字", out.cross_count, 1);
-    check(c.last_cross_dist >= cfg.cross1_dist_min_mm &&
-          c.last_cross_dist <= cfg.cross1_dist_max_mm,
-          "cross1 里程落在门槛内", (long)c.last_cross_dist, 894);
+    check(out.cross_count == 1, "已过第 1 次十字事件", out.cross_count, 1);
+    check(c.cross1_anchor >= cfg.cross1_dist_min_mm &&
+          c.cross1_anchor <= cfg.cross1_dist_max_mm,
+          "cross1_anchor 落在可信窗口内", (long)c.cross1_anchor, 894);
+    check(c.cross2_anchor < 0.0f, "cross2 没定位（漏检）", (long)c.cross2_anchor, -1);
 
     /* 之后只喂 010，第 2 次十字永远不出现 -> 必须由第二级停车 */
     saw_brake = 0;
@@ -353,9 +375,9 @@ static void test_cross1_too_early(void)
 
     feed(&c, &cfg, 0x02, 30, &out);      /* 里程只有约 84mm */
     feed(&c, &cfg, 0x07, 3, &out);       /* 里程这么小就遇到横线 = 误识别 */
-    check(out.cross_count == 1, "误识别的十字被计入计数", out.cross_count, 1);
-    check(c.last_cross_dist < cfg.cross1_dist_min_mm,
-          "cross1 里程低于门槛下限", (long)c.last_cross_dist, 84);
+    check(out.cross_count == 1, "误识别的十字被计入事件数", out.cross_count, 1);
+    check(c.cross1_anchor < 0.0f,
+          "窗口外的假事件不建立 anchor", (long)c.cross1_anchor, -1);
 
     /* 关键：不能早停。必须跑到第三级兜底（约 5156mm）才停 */
     saw_brake = 0;
@@ -391,8 +413,8 @@ static void test_cross1_too_late(void)
     feed(&c, &cfg, 0x02, 300, &out);     /* 里程约 1542mm */
     feed(&c, &cfg, 0x07, 3, &out);
     check(out.cross_count == 1, "已过第 1 次十字", out.cross_count, 1);
-    check(c.last_cross_dist > cfg.cross1_dist_max_mm,
-          "cross1 里程高于门槛上限", (long)c.last_cross_dist, 1542);
+    check(c.cross1_anchor < 0.0f,
+          "窗口外的假事件不建立 anchor", (long)c.cross1_anchor, -1);
 
     saw_brake = 0;
     for (i = 0; i < 3000; i++) {
